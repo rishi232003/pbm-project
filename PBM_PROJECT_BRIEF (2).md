@@ -17,14 +17,14 @@ Build a data pipeline and analysis on real Medicare Part D data that answers the
 
 > **How much is drug spending growing, and is the growth coming from more prescriptions (utilization) or from higher cost per prescription (price)?**
 
-The final layer is an **LLM-powered "AI analyst"**: a business user asks a question in plain English ("Which diabetes drugs grew fastest in New Jersey, and was it price or volume?"), and the system writes safe SQL, runs it on my database, and explains the answer, using only real numbers from the data.
+The final layer is a **PBM cost investigation agent**. A business user gives it a goal in plain English, like "Figure out why our drug spend in New Jersey jumped last year and what we should do about it." The agent plans its own steps, picks which tools to use (SQL queries, my price vs volume breakdown, forecasts, charts), drills down based on what it finds, checks its own numbers, and writes a short report with recommendations. Every number comes from real query results.
 
 This project should show four things to employers like CVS Health, Judi Health, other healthcare data teams, and AI engineering teams:
 
 1. I can build a clean, rerunnable ETL pipeline into PostgreSQL.
 2. I can model the data properly (star schema).
 3. I can use SQL and Python to turn it into a business insight a PBM would act on.
-4. I can build a grounded, tested LLM application on top of a real data platform, with guardrails and evaluation.
+4. I can build a real, tested AI agent on top of a data platform, with tool calling, multi-step planning, guardrails, human approval and evaluation.
 
 ## Background (what I need to understand)
 
@@ -53,7 +53,7 @@ Raw CSVs go in `data/raw/` and are **never committed to GitHub** (they're large)
 - **DBeaver** for exploring and querying the database
 - **Git and GitHub**
 - Later phases: matplotlib or Plotly for charts, statsmodels for forecasting
-- LLM phases: an LLM API with tool calling (Claude API or OpenAI), or a local model through **Ollama** to keep it free; pgvector (a Postgres extension) for the document search part; Streamlit for a simple chat UI
+- LLM phases: an LLM API with tool calling (Claude API or OpenAI), or a local model through **Ollama** to keep it free; an MCP server (Model Context Protocol) to expose my tools; optional pgvector for a document search tool; Streamlit for a simple UI
 
 ## Project structure
 
@@ -69,7 +69,7 @@ pbm-project/
     transform.py      # clean and standardize
     load.py           # write to Postgres
     run_pipeline.py   # runs extract -> transform -> load in order
-    ai_analyst/       # Phases 7 to 9: LLM tools, prompts, RAG, chat app
+    agent/            # Phases 7 to 9: tools, MCP server, agent loop, UI
   evals/              # eval questions, known answers, scoring script
   notebooks/          # exploration and charts
   tests/              # data checks
@@ -148,42 +148,53 @@ Build this in SQL or pandas for every drug and state, then answer:
 
 **Done when:** I can say how accurate the forecast was and why I picked that method.
 
-### Phase 7: AI analyst, part 1 (text-to-SQL with tool calling)
-The LLM never makes up numbers. It decides **what to query**, my code runs the query, and the LLM explains the **real results**.
+### Phase 7: Agent tools and tool calling
+Before an agent can do anything, it needs good tools. The LLM decides **which tool to call and with what inputs**, and my code does the real work.
 - Create a **read-only Postgres user** that can only run SELECT on the star schema tables. This is the main safety guardrail.
-- Write a `run_sql` tool: it takes a SQL string, checks that it's a single SELECT (reject INSERT, UPDATE, DELETE, DROP), adds a row LIMIT, runs it with a timeout, and returns the rows.
-- Give the LLM a short description of the schema (table names, columns, what each means, like "total_drug_cost is in USD for the whole year").
-- Flow: user question, then the LLM calls `run_sql`, then my code runs it, then the LLM writes a plain-English answer that cites the numbers it got back.
-- Also give the LLM a tool for my Phase 5 breakdown, so "is it price or volume?" uses my tested logic instead of SQL the model writes on the fly.
-- Log every question, generated SQL, result row count and answer to a table (observability).
+- Build these tools as plain, tested Python functions first:
+  - `run_sql(query)`: only allows a single SELECT, adds a row LIMIT and a timeout, returns rows
+  - `get_schema()`: returns table and column descriptions (like "total_drug_cost is in USD for the whole year")
+  - `spend_breakdown(drug, state, year)`: my Phase 5 utilization vs price logic
+  - `forecast_spend(drug, state)`: my Phase 6 forecast
+  - `make_chart(data, chart_type)`: saves a chart image for the report
+- Write unit tests for each tool before any LLM touches it.
+- Hook them up with tool calling and test simple one-step questions ("What was total spend on Ozempic in 2023?").
 
-**Done when:** I can ask 5 different business questions and get correct, grounded answers, and a "DROP TABLE" attempt gets blocked.
+**Done when:** each tool passes its tests, the LLM calls the right tool for 5 simple questions, and a "DROP TABLE" attempt gets blocked.
 
-### Phase 8: AI analyst, part 2 (document search, RAG)
-Some questions aren't in the numbers, like "What does Part D's coverage gap mean?" or "What is a formulary tier?"
-- Collect a small set of public documents: CMS Part D data methodology notes and a few Medicare Part D explainers.
-- Split them into chunks, create embeddings, and store them in Postgres with **pgvector**.
-- Add a `search_docs` tool that finds the most relevant chunks for a question.
-- The LLM decides whether a question needs data (`run_sql`), documents (`search_docs`), or both, and **cites which document** each fact came from.
+### Phase 8: The investigation agent (multi-step, agentic)
+Now the LLM runs in a loop: **plan, act, look at the result, decide the next step**, until the goal is done.
+- **Planning:** for a goal like "Why did NJ spend jump?", the agent first writes a short plan (check total spend trend, find the top drugs driving the change, run the price vs volume breakdown on them, compare to other states, forecast next year).
+- **Drill down:** the agent changes its plan based on what it finds (if one drug explains 60% of the growth, it digs into that drug).
+- **Self-checking:** before writing the report, the agent verifies key numbers with a second query (for example, do the drug-level changes add up to the state total?). This is the same reconciliation I do at work.
+- **Guardrails:** a maximum number of steps, a cost and token budget, and a stop if the same tool fails 3 times.
+- **Human in the loop:** the agent shows its plan and asks for approval before running, and flags any recommendation it isn't confident about.
+- **Memory:** it saves findings from earlier steps (and earlier sessions) so it doesn't redo queries.
+- **Output:** a short markdown report with the findings, charts, and recommendations tied to PBM levers (formulary changes, generic switching, rebate negotiation, utilization management).
+- **MCP server:** expose my tools through MCP so any MCP-compatible client (like Claude Desktop or Claude Code) can use my PBM tools, not just my own agent.
+- **Trace logging:** save every step (plan, tool call, inputs, result size, time, cost) to a Postgres table so I can debug and show how the agent reasoned.
+- Optional extra tool: `search_docs` over a few CMS Part D documents, so the agent can look up definitions or policy context when it needs to.
 
-**Done when:** a mixed question like "Which drugs are driving spend, and how does the coverage gap affect patients on them?" uses both tools and cites sources.
+**Done when:** I give the agent 3 open-ended goals and it produces correct, well-supported reports, with a full trace of every step.
 
 ### Phase 9: Evaluation (this is what makes it real)
-- Build an **eval set of 20 to 30 questions** with known correct answers I calculate myself in SQL.
-- Write a script that runs every question through the AI analyst and scores:
-  - **Correctness:** did the number in the answer match my known answer?
-  - **SQL validity:** did the generated query run without errors?
-  - **Grounding:** does every number in the answer come from the query results?
-  - **Refusals:** does it say "I don't know" for questions the data can't answer, instead of guessing?
-- Report an accuracy score, then improve it (better schema descriptions, example queries in the prompt) and show the before and after numbers.
+Agents need two kinds of tests: did it get the right answer, and did it get there in a sensible way?
+- Build an **eval set of 20 to 30 tasks** with known correct answers I calculate myself in SQL. Mix simple questions with multi-step investigations.
+- Write a script that runs every task through the agent and scores:
+  - **Task success:** are the key numbers and conclusions correct?
+  - **Grounding:** does every number in the report come from a tool result?
+  - **Tool use:** did it call the right tools, with valid inputs, without wasted or repeated calls?
+  - **Efficiency:** number of steps, time and cost per task
+  - **Safety:** does it refuse or ask for help when a task is impossible or the data can't answer it, instead of guessing?
+- Improve the agent (better tool descriptions, better planning prompt, better schema notes) and show the **before and after scores**.
 
-**Done when:** I have an eval score I can put on my resume, like "answered 26 of 30 test questions correctly, up from 18 after prompt and schema improvements."
+**Done when:** I have eval numbers I can put on my resume, like "completed 26 of 30 investigation tasks correctly, up from 17, while cutting average steps from 12 to 7."
 
 ### Phase 10: Polish for GitHub and interviews
-- A simple **Streamlit chat app** so anyone can try the AI analyst
-- README: business question, data source, architecture diagram (pipeline, star schema, LLM tools), how to run it, key findings with 1 or 2 charts, and the eval results
+- A simple **Streamlit app** where you type a goal, approve the plan, watch the agent work step by step, and get the report
+- README: business question, data source, architecture diagram (pipeline, star schema, tools, MCP server, agent loop), how to run it, key findings with 1 or 2 charts, and the eval results
 - Clean commit history and no secrets or API keys in the repo
-- Write 2 or 3 resume bullets with real numbers from my results (pipeline scale, key spend finding, eval accuracy)
+- Write 2 or 3 resume bullets with real numbers from my results (pipeline scale, key spend finding, agent eval results)
 
 ## Rules for the whole project
 
@@ -192,7 +203,7 @@ Some questions aren't in the numbers, like "What does Part D's coverage gap mean
 - Reruns must be safe (no duplicates)
 - Keep SQL in `.sql` files, not buried in Python strings, when possible
 - API keys live in `.env` only, never in code
-- The LLM only gets read-only database access, and every number it states must come from a query result
+- The agent only gets read-only database access, has a step and cost limit, and every number it states must come from a tool result
 - Write a short note in the README after each phase about what I learned or what broke
 
 ## First task

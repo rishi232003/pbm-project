@@ -13,3 +13,7 @@ __pycache__/
 # notebooks / OS
 .ipynb_checkpoints/
 .DS_Store
+
+
+data/stage/*
+!data/stage/.gitkeep
