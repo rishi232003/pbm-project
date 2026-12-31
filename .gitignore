@@ -1,0 +1,15 @@
+# raw data (never commit)
+data/raw/*
+!data/raw/.gitkeep
+
+# secrets
+.env
+
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# notebooks / OS
+.ipynb_checkpoints/
+.DS_Store
